@@ -338,11 +338,14 @@ const BP = {
   finalBalance(lines){
     const re = /A\s*-\s*SALDO\s+DE\s+CONTA\s+CORRENTE\s*(-?[\d.]+,\d{2})/;
     for (const l of lines) { const m = re.exec(normalize(l)); if (m) { const v = toFloat(m[1]); if (!isNaN(v)) return v; } }
-    return null;
+    const reDia = /SALDO\s+TOTAL\s+DISPONIVEL\s+DIA\s*(-?[\d.]+,\d{2})/;
+    let last = null;
+    for (const l of lines) { const m = reDia.exec(normalize(l)); if (m) { const v = toFloat(m[1]); if (!isNaN(v)) last = v; } }
+    return last;
   },
   account(lines){
     const txt = normalize(lines.slice(0, 20).join(" "));
-    const m = /AGENCIA:\s*(\d+).*?CONTA:\s*([\d-]+)/.exec(txt);
+    const m = /AGENCIA:?\s*(\d+).*?CONTA:?\s*([\d-]+)/.exec(txt);
     return m ? [m[1], m[2].replace(/-/g, "")] : [null, null];
   },
 
@@ -497,7 +500,77 @@ const BP = {
     }
     return out;
   },
-  itau(lines){
+  ITAU_DATE: /^\d{2}\/\d{2}\/\d{4}$/,
+  ITAU_VAL: /^-?\d{1,3}(?:\.\d{3})*,\d{2}$/,
+  ITAU_SKIP: ["SALDO ANTERIOR", "SALDO TOTAL DISPONIVEL", "SALDO DA CONTA", "SD CTA/APL"],
+  itauHeader(ln){
+    const t = ln.words.map(w => normalize(w.text));
+    const iD = t.indexOf("DATA"), iL = t.findIndex(x => x.startsWith("LANCAMENTOS")), iR = t.indexOf("RAZAO");
+    const iC = t.findIndex(x => x.startsWith("CNPJ")), iV = t.indexOf("VALOR"), iS = t.indexOf("SALDO");
+    if (iD < 0 || iL <= iD || iR <= iL || iC <= iR || iV <= iC || iS <= iV) return null;
+    const ws = ln.words, vEnd = ws[iV + 1] && /^\(R\$\)$/.test(ws[iV + 1].text) ? ws[iV + 1].x1 : ws[iV].x1;
+    return {top: ln.top, dateMax: ws[iL].x0 - 4, razao: ws[iR].x0, cnpj: ws[iC].x0, valSplit: (vEnd + ws[iS].x0) / 2};
+  },
+  itauCoord(pages){
+    const MAX_DIST = 20;
+    let lay = null;
+    for (const pg of pages) {
+      for (const ln of groupLines(pg.words)) { lay = BP.itauHeader(ln); if (lay) break; }
+      if (lay) break;
+    }
+    const records = [];
+    BP.itauOrphans = [];
+    for (const page of pages) {
+      const W = page.width;
+      const G = lay || {dateMax: W * 0.14, razao: W * 0.38, cnpj: W * 0.61, valSplit: W * 0.865};
+      let yStart = -1e9, yEnd = 1e9;
+      for (const ln of groupLines(page.words)) {
+        const h = BP.itauHeader(ln);
+        if (h) yStart = h.top + 4;
+        else if (ln.top > yStart && ln.words[0].x0 < G.dateMax && normalize(ln.words[0].text).startsWith("AVISO")) { yEnd = ln.top - 1; break; }
+      }
+      const body = page.words.filter(w => w.top > yStart && w.top < yEnd);
+      const anchors = [], anchorSet = new Set();
+      for (const w of body) {
+        if (w.x0 < G.dateMax && BP.ITAU_DATE.test(w.text)) { anchors.push({date: w.text, cy: (w.top + w.bottom) / 2, words: []}); anchorSet.add(w); }
+      }
+      if (!anchors.length) continue;
+      for (const w of body) {
+        if (anchorSet.has(w)) continue;
+        const cy = (w.top + w.bottom) / 2;
+        let best = anchors[0];
+        for (const a of anchors) if (Math.abs(a.cy - cy) < Math.abs(best.cy - cy)) best = a;
+        if (Math.abs(best.cy - cy) <= MAX_DIST) best.words.push(w); else BP.itauOrphans.push(w.text);
+      }
+      for (const a of anchors) {
+        const sameRow = a.words.filter(w => Math.abs((w.top + w.bottom) / 2 - a.cy) <= 3);
+        const vals = sameRow.filter(w => w.x0 >= G.cnpj && w.x1 <= G.valSplit && BP.ITAU_VAL.test(w.text)).sort((x, y) => x.x0 - y.x0);
+        if (!vals.length) continue;
+        const keep = w => w.x0 < G.cnpj - 2 && !/^(?:\.{2,}|…)$/.test(w.text) && !/^\d{10,}$/.test(w.text);
+        const cell = ws => groupLines(ws.filter(keep)).map(l => l.text).join(" ").split(/\s+/).filter(Boolean);
+        const lt = cell(a.words.filter(w => w.x0 < G.razao - 3)), rt = cell(a.words.filter(w => w.x0 >= G.razao - 3));
+        let k = Math.min(lt.length, rt.length);
+        for (; k > 0; k--) if (lt.slice(-k).join(" ") === rt.slice(0, k).join(" ")) break;
+        records.push({date: a.date, val: vals[vals.length - 1].text, desc: lt.concat(rt.slice(k)).join(" ")});
+      }
+    }
+    return records;
+  },
+  itauMontar(records){
+    const out = [];
+    for (const r of records) {
+      const d = normalize(r.desc);
+      if (!r.desc || BP.ITAU_SKIP.some(s => d.includes(s))) continue;
+      const dt = BP.parseDate(r.date), val = toFloat(r.val);
+      if (!dt || isNaN(val)) continue;
+      out.push({date: dt, amount: val, description: r.desc});
+    }
+    return out;
+  },
+  itau(lines, pages){
+    if (pages) {
+      try { const tx = BP.itauMontar(BP.itauCoord(pages)); if (tx.length) return tx; } catch (e) { console.error(e); }
+    }
     return BP.generic(lines, {
       re: /(\d{2}\/\d{2}(?:\/\d{2,4})?)\s+(.+?)\s+(-?[\d.]+,\d{2})\s*([CD])?/i,
       skip: ["SALDO DA CONTA", "SD CTA/APL", "SALDO ANTERIOR"],
@@ -552,7 +625,7 @@ const BANKS = {
 };
 const BANK_SIGNATURES = [
   ["Santander (033)", [["SANTANDER",3],["CONTAMAX",5],["INTERNET BANKING EMPRESARIAL",4],["BLOQUEIO DIA",3],["4004 2125",4],["0800 702 2125",4]]],
-  ["Itaú Unibanco (341)", [["ITAU UNIBANCO",5],["BANCO ITAU",4],["ITOKEN",4],["0300 789 8484",4]]],
+  ["Itaú Unibanco (341)", [["ITAU UNIBANCO",5],["BANCO ITAU",4],["ITOKEN",4],["0300 789 8484",4],["ITAU.COM.BR",4],["SALDO TOTAL DISPONIVEL DIA",5],["RAZAO SOCIAL CNPJ/CPF VALOR",5]]],
   ["Bradesco (237)", [["BANCO BRADESCO",5],["BRADESCO S.A",5],["BRADESCO PRIME",4],["BRADESCO",3],["0800 704 8383",4]]],
   ["Banco do Brasil (001)", [["BANCO DO BRASIL",5],["BB.COM.BR",5],["0800 729 0722",4],["AGENCIA BB",3]]],
   ["Caixa Econômica Federal (104)", [["CAIXA ECONOMICA FEDERAL",5],["CEF",2],["0800 726 0101",4],["CAIXA.GOV",4]]],
@@ -696,7 +769,7 @@ function readExtract(){
   const ign = $("ignContaMax").checked;
   let tx;
   try {
-    tx = code === "033" ? BP.santander(S.lines, S.pages, ign) : BP[fn](S.lines);
+    tx = code === "033" ? BP.santander(S.lines, S.pages, ign) : BP[fn](S.lines, S.pages);
   } catch (e) {
     console.error(e);
     $("readMsg").innerHTML = `<div class="msg err">Erro ao processar o PDF: ${esc(e.message || e)}</div>`;
@@ -737,8 +810,8 @@ function renderResult(){
     .map(([c, l, v]) => `<div class="card ${c}"><div class="l">${l}</div><div class="v">${brlPlain(v)}</div></div>`).join("");
   if (p.pdfFinal !== null) {
     $("recon").innerHTML = Math.abs(t.final - p.pdfFinal) < 0.005
-      ? `<div class="check ok">✅ Conferência: o saldo final calculado (${brlPlain(t.final)}) bate com o saldo da conta corrente do extrato.</div>`
-      : `<div class="check warn">⚠️ Conferência: o saldo calculado (${brlPlain(t.final)}) difere do saldo da conta corrente do extrato (${brlPlain(p.pdfFinal)}). Verifique o saldo inicial e a opção do ContaMax.</div>`;
+      ? `<div class="check ok">✅ Conferência: o saldo final calculado (${brlPlain(t.final)}) bate com o saldo final do extrato.</div>`
+      : `<div class="check warn">⚠️ Conferência: o saldo calculado (${brlPlain(t.final)}) difere do saldo final do extrato (${brlPlain(p.pdfFinal)}). Verifique o saldo inicial${p.bank === "Santander (033)" ? " e a opção do ContaMax" : ""}.</div>`;
   } else $("recon").innerHTML = "";
   renderStale();
   renderSelList(); renderTable(); renderTx(); refreshDownloads();
