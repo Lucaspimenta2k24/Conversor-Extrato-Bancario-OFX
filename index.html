@@ -331,8 +331,8 @@ const BP = {
     return (dt.getFullYear() === yy && dt.getMonth() === m - 1 && dt.getDate() === d) ? dt : null;
   },
   initialBalance(lines){
-    const re = /(?:SALDO\s+ANTERIOR|SD\s+CTA\/APL|SALDO\s+INICIAL)\s*[:.-]?\s*(?:\d{6}\s+)?(-?[\d.]+,\d{2})/i;
-    for (const l of lines) { const m = re.exec(l.trim()); if (m) { const v = toFloat(m[1]); if (!isNaN(v)) return v; } }
+    const re = /(?:SALDO\s+ANTERIOR|SD\s+CTA\/APL|SALDO\s+INICIAL)\s*[:.-]?\s*(?:\d{6}\s+)?(-?[\d.]+,\d{2})(?:\s*([CD])\b)?/i;
+    for (const l of lines) { const m = re.exec(l.trim()); if (m) { const v = toFloat(m[1]); if (!isNaN(v)) return m[2] && m[2].toUpperCase() === "D" ? -v : v; } }
     return 0;
   },
   finalBalance(lines){
@@ -341,11 +341,14 @@ const BP = {
     const reDia = /SALDO\s+TOTAL\s+DISPONIVEL\s+DIA\s*(-?[\d.]+,\d{2})/;
     let last = null;
     for (const l of lines) { const m = reDia.exec(normalize(l)); if (m) { const v = toFloat(m[1]); if (!isNaN(v)) last = v; } }
+    if (last !== null) return last;
+    const reBB = /\bS A L D O\s+(-?[\d.]+,\d{2})\s*([CD])\b/;
+    for (const l of lines) { const m = reBB.exec(normalize(l)); if (m) { const v = toFloat(m[1]); if (!isNaN(v)) last = m[2] === "D" ? -v : v; } }
     return last;
   },
   account(lines){
     const txt = normalize(lines.slice(0, 20).join(" "));
-    const m = /AGENCIA:?\s*(\d+).*?CONTA:?\s*([\d-]+)/.exec(txt);
+    const m = /AGENCIA:?\s*(\d+).*?CONTA:?\s*([\d-]+)/.exec(txt) || /AGENCIA\s+(\d+)(?:-[0-9X])?\s+CONTA(?:\s+CORRENTE)?\s*:?\s*(\d+(?:-[0-9X])?)/.exec(txt);
     return m ? [m[1], m[2].replace(/-/g, "")] : [null, null];
   },
 
@@ -577,7 +580,42 @@ const BP = {
       sign: (v, tp) => tp ? (tp.toUpperCase() === "D" ? -Math.abs(v) : Math.abs(v)) : v
     });
   },
+  BB_VAL: "-?\\d{1,3}(?:\\.\\d{3})*,\\d{2}",
+  BB_SKIP: ["SALDO ANTERIOR", "S A L D O", "SALDO DO DIA", "SALDO PARCIAL"],
+  bbTexto(lines){
+    const reAny = /^\d{2}\/\d{2}\/\d{4}\s+\d{4}\s+\d{5}\s+\d{3}\s+/;
+    const re = new RegExp("^(\\d{2}/\\d{2}/\\d{4})\\s+\\d{4}\\s+\\d{5}\\s+\\d{3}\\s+(.+?)(?:\\s+[\\d.]+)?\\s+(" + BP.BB_VAL + ")\\s+([CD])(?:\\s+" + BP.BB_VAL + "\\s+[CD])?$");
+    const recs = [];
+    let cur = null;
+    for (const raw of lines) {
+      const line = raw.replace(/\s{2,}/g, " ").trim();
+      if (!line) continue;
+      if (reAny.test(line)) {
+        cur = null;
+        const m = re.exec(line);
+        if (!m) continue;
+        const h = normalize(m[2]);
+        if (BP.BB_SKIP.some(s => h.includes(s))) continue;
+        cur = {date: m[1], val: m[3], dc: m[4], hist: m[2].trim(), det: []};
+        recs.push(cur);
+        continue;
+      }
+      if (!cur) continue;
+      if (/^-{5,}$/.test(line) || normalize(line).startsWith("OBSERVA")) { cur = null; continue; }
+      cur.det.push(line);
+    }
+    const out = [];
+    for (const r of recs) {
+      const dt = BP.parseDate(r.date), v = toFloat(r.val);
+      if (!dt || isNaN(v)) continue;
+      const det = r.det.join(" ").replace(/\b\d{2}\/\d{2}\s+\d{2}:\d{2}\b/g, " ").split(/\s+/).filter(t => t && !/^\d{11,}$/.test(t)).join(" ");
+      out.push({date: dt, amount: r.dc === "D" ? -Math.abs(v) : Math.abs(v), description: (r.hist + " " + det).trim()});
+    }
+    return out;
+  },
   bb(lines){
+    const tx = BP.bbTexto(lines);
+    if (tx.length) return tx;
     return BP.generic(lines, {
       re: /(\d{2}\/\d{2}(?:\/\d{2,4})?)\s+(.+?)\s+([\d.]+,\d{2})\s*([CD])/i,
       skip: ["SALDO ANTERIOR", "S A L D O", "RESUMO"],
@@ -627,7 +665,7 @@ const BANK_SIGNATURES = [
   ["Santander (033)", [["SANTANDER",3],["CONTAMAX",5],["INTERNET BANKING EMPRESARIAL",4],["BLOQUEIO DIA",3],["4004 2125",4],["0800 702 2125",4]]],
   ["Itaú Unibanco (341)", [["ITAU UNIBANCO",5],["BANCO ITAU",4],["ITOKEN",4],["0300 789 8484",4],["ITAU.COM.BR",4],["SALDO TOTAL DISPONIVEL DIA",5],["RAZAO SOCIAL CNPJ/CPF VALOR",5]]],
   ["Bradesco (237)", [["BANCO BRADESCO",5],["BRADESCO S.A",5],["BRADESCO PRIME",4],["BRADESCO",3],["0800 704 8383",4]]],
-  ["Banco do Brasil (001)", [["BANCO DO BRASIL",5],["BB.COM.BR",5],["0800 729 0722",4],["AGENCIA BB",3]]],
+  ["Banco do Brasil (001)", [["BANCO DO BRASIL",5],["BB.COM.BR",5],["0800 729 0722",4],["AGENCIA BB",3],["DT. BALANCETE DT. MOVIMENTO",6],["CONSULTAS - EXTRATO DE CONTA CORRENTE",4]]],
   ["Caixa Econômica Federal (104)", [["CAIXA ECONOMICA FEDERAL",5],["CEF",2],["0800 726 0101",4],["CAIXA.GOV",4]]],
   ["Sicoob (756)", [["SICOOB",5],["0800 642 2200",4]]],
   ["Sicredi (748)", [["SICREDI",5],["0800 724 7220",4]]],
@@ -708,7 +746,7 @@ function buildConfig(tx){
   return rows.map((g, i) => ({id: i, parte: g.parte, tipo: g.tipo, qtd: g.qtd, total: Math.round(g.total * 100) / 100,
     conta: null, codhis: null, hist: HIST_PADRAO, doc: "", filtro: "P"}));
 }
-const prefixKey = (text, k) => String(text).toUpperCase().split(/\s+/).filter(Boolean).slice(0, k).join(" ");
+const prefixKey = (text, k) => String(text).toUpperCase().split(/\s+/).filter(t => t && !/^[-–—_.,;:\/|]+$/.test(t)).slice(0, k).join(" ");
 
 /* ═══════════════════════════ ESTADO / UI ═══════════════════════════ */
 const S = {
@@ -831,7 +869,7 @@ function groupData(){
     if (!groups.has(key)) groups.set(key, {key, n: 0, q: 0, t: 0, vazias: 0, mais: false});
     const g = groups.get(key);
     g.n++; g.q += r.qtd; g.t += r.total; if (r.conta === null) g.vazias++;
-    if (r.parte.split(/\s+/).filter(Boolean).length > S.gw) g.mais = true;
+    if (r.parte.split(/\s+/).filter(t => t && !/^[-–—_.,;:\/|]+$/.test(t)).length > S.gw) g.mais = true;
   }
   return [...groups.values()].sort((a, b) => b.q - a.q || (a.key < b.key ? -1 : 1));
 }
