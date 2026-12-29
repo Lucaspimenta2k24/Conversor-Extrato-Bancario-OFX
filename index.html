@@ -344,11 +344,14 @@ const BP = {
     if (last !== null) return last;
     const reBB = /\bS A L D O\s+(-?[\d.]+,\d{2})\s*([CD])\b/;
     for (const l of lines) { const m = reBB.exec(normalize(l)); if (m) { const v = toFloat(m[1]); if (!isNaN(v)) last = m[2] === "D" ? -v : v; } }
-    return last;
+    if (last !== null) return last;
+    const reTot = /^TOTAL\s+-?[\d.]+,\d{2}\s+-?[\d.]+,\d{2}\s+(-?[\d.]+,\d{2})$/;
+    for (const l of lines) { const m = reTot.exec(normalize(l).trim()); if (m) { const v = toFloat(m[1]); if (!isNaN(v)) return v; } }
+    return null;
   },
   account(lines){
     const txt = normalize(lines.slice(0, 20).join(" "));
-    const m = /AGENCIA:?\s*(\d+).*?CONTA:?\s*([\d-]+)/.exec(txt) || /AGENCIA\s+(\d+)(?:-[0-9X])?\s+CONTA(?:\s+CORRENTE)?\s*:?\s*(\d+(?:-[0-9X])?)/.exec(txt);
+    const m = /AGENCIA:?\s*(\d+).*?CONTA:?\s*([\d-]+)/.exec(txt) || /AGENCIA\s+(\d+)(?:-[0-9X])?\s+CONTA(?:\s+CORRENTE)?\s*:?\s*(\d+(?:-[0-9X])?)/.exec(txt) || /\bAG:\s*(\d+)\s*\|\s*CC:\s*([\d-]+)/.exec(txt);
     return m ? [m[1], m[2].replace(/-/g, "")] : [null, null];
   },
 
@@ -622,7 +625,73 @@ const BP = {
       sign: (v, tp) => tp.toUpperCase() === "D" ? -Math.abs(v) : v
     });
   },
-  bradesco(lines){
+  BRAD_DATE: /^\d{2}\/\d{2}\/\d{4}$/,
+  BRAD_VAL: /^-?\d{1,3}(?:\.\d{3})*,\d{2}$/,
+  BRAD_SKIP: ["SALDO ANTERIOR", "ULTIMO SALDO"],
+  bradHeader(ln){
+    const t = ln.words.map(w => normalize(w.text));
+    const iD = t.indexOf("DATA"), iL = t.findIndex(x => x.startsWith("LANCAMENTO")), iC = t.findIndex(x => x.startsWith("DCTO"));
+    const iCr = t.findIndex(x => x.startsWith("CREDITO")), iDb = t.findIndex(x => x.startsWith("DEBITO")), iS = t.indexOf("SALDO");
+    if (iD < 0 || iL <= iD || iC <= iL || iCr <= iC || iDb <= iCr || iS <= iDb) return null;
+    const ws = ln.words, dbEnd = ws[iDb + 1] && /^\(R\$\)$/.test(ws[iDb + 1].text) ? ws[iDb + 1].x1 : ws[iDb].x1;
+    return {top: ln.top, dateMax: ws[iL].x0 - 5, lanc: ws[iL].x0 - 3, dcto: ws[iC].x0 - 6, debit: ws[iDb].x0 - 12, split: (dbEnd + ws[iS].x0) / 2};
+  },
+  bradescoCoord(pages){
+    const MAX_DIST = 14, records = [];
+    let date = null, done = false, lay = null;
+    for (const page of pages) {
+      if (done) break;
+      let hdr = null, yStart = -1e9, yEnd = 1e9;
+      for (const ln of groupLines(page.words)) {
+        const h = BP.bradHeader(ln);
+        if (h && !hdr) { hdr = h; yStart = h.top + 4; if (!lay) lay = h; continue; }
+        const n = normalize(ln.text);
+        if ((hdr || lay) && (/^TOTAL\s+-?\d/.test(n) || n.startsWith("ULTIMOS LANCAMENTOS"))) { yEnd = ln.top - 1; done = true; break; }
+      }
+      const G = hdr || lay;
+      if (!G) continue;
+      const body = page.words.filter(w => w.top > yStart && w.top < yEnd);
+      const cyOf = w => (w.top + w.bottom) / 2;
+      const anchors = body.filter(w => w.x1 > G.split && BP.BRAD_VAL.test(w.text)).map(w => ({cy: cyOf(w), words: []})).sort((a, b) => a.cy - b.cy);
+      if (!anchors.length) continue;
+      const isDesc = w => w.x0 >= G.lanc && w.x0 < G.dcto && !BP.BRAD_DATE.test(w.text);
+      for (const w of body) {
+        if (!isDesc(w)) continue;
+        const cy = cyOf(w);
+        let best = anchors[0];
+        for (const a of anchors) if (Math.abs(a.cy - cy) < Math.abs(best.cy - cy)) best = a;
+        if (Math.abs(best.cy - cy) <= MAX_DIST) best.words.push(w);
+      }
+      for (const a of anchors) {
+        const row = body.filter(w => Math.abs(cyOf(w) - a.cy) <= 3);
+        const vals = row.filter(w => w.x1 <= G.split && BP.BRAD_VAL.test(w.text)).sort((x, y) => x.x0 - y.x0);
+        if (!vals.length) continue;
+        const dw = row.find(w => w.x0 < G.dateMax && BP.BRAD_DATE.test(w.text));
+        if (dw) date = dw.text;
+        if (!date) continue;
+        const v = vals[vals.length - 1];
+        const toks = groupLines(a.words).map(l => l.text).join(" ").split(/\s+/).filter(t => t && !/^\d{5,}$/.test(t));
+        if (toks.length && /^\d{2}\/\d{2}$/.test(toks[toks.length - 1])) toks.pop();
+        records.push({date, val: v.text, deb: v.text.startsWith("-") || v.x0 >= G.debit, desc: toks.join(" ")});
+      }
+    }
+    return records;
+  },
+  bradMontar(records){
+    const out = [];
+    for (const r of records) {
+      const d = normalize(r.desc);
+      if (!r.desc || BP.BRAD_SKIP.some(s => d.includes(s))) continue;
+      const dt = BP.parseDate(r.date), v = toFloat(r.val);
+      if (!dt || isNaN(v)) continue;
+      out.push({date: dt, amount: r.deb ? -Math.abs(v) : Math.abs(v), description: r.desc});
+    }
+    return out;
+  },
+  bradesco(lines, pages){
+    if (pages) {
+      try { const tx = BP.bradMontar(BP.bradescoCoord(pages)); if (tx.length) return tx; } catch (e) { console.error(e); }
+    }
     return BP.generic(lines, {
       re: /(\d{2}\/\d{2}(?:\/\d{2,4})?)\s+(.+?)\s+(-?[\d.]+,\d{2})([+-])?/i,
       skip: ["SALDO ANTERIOR", "ULTIMO SALDO"],
@@ -664,7 +733,7 @@ const BANKS = {
 const BANK_SIGNATURES = [
   ["Santander (033)", [["SANTANDER",3],["CONTAMAX",5],["INTERNET BANKING EMPRESARIAL",4],["BLOQUEIO DIA",3],["4004 2125",4],["0800 702 2125",4]]],
   ["Itaú Unibanco (341)", [["ITAU UNIBANCO",5],["BANCO ITAU",4],["ITOKEN",4],["0300 789 8484",4],["ITAU.COM.BR",4],["SALDO TOTAL DISPONIVEL DIA",5],["RAZAO SOCIAL CNPJ/CPF VALOR",5]]],
-  ["Bradesco (237)", [["BANCO BRADESCO",5],["BRADESCO S.A",5],["BRADESCO PRIME",4],["BRADESCO",3],["0800 704 8383",4]]],
+  ["Bradesco (237)", [["BANCO BRADESCO",5],["BRADESCO S.A",5],["BRADESCO PRIME",4],["BRADESCO",3],["0800 704 8383",4],["EXTRATO CONSOLIDADO / POR PERIODO",5],["DCTO. CREDITO (R$) DEBITO (R$) SALDO (R$)",5],["INVESTIMENTO SEM BAIXA AUTOMATICA",3]]],
   ["Banco do Brasil (001)", [["BANCO DO BRASIL",5],["BB.COM.BR",5],["0800 729 0722",4],["AGENCIA BB",3],["DT. BALANCETE DT. MOVIMENTO",6],["CONSULTAS - EXTRATO DE CONTA CORRENTE",4]]],
   ["Caixa Econômica Federal (104)", [["CAIXA ECONOMICA FEDERAL",5],["CEF",2],["0800 726 0101",4],["CAIXA.GOV",4]]],
   ["Sicoob (756)", [["SICOOB",5],["0800 642 2200",4]]],
